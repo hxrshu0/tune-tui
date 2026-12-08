@@ -18,6 +18,22 @@ On Arch Linux: `sudo pacman -S rust yt-dlp mpv`
 cargo run --release
 ```
 
+## Install
+
+On Linux or macOS, install the Rust toolchain, `yt-dlp`, and `mpv` first. The installer builds Tune TUI from the `main` branch and places the executable in `~/.local/bin`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/hxrshu0/tune-tui/main/install.sh | sh
+```
+
+If `~/.local/bin` is not on your `PATH`, add it with `export PATH="$HOME/.local/bin:$PATH"`, then launch the app with:
+
+```sh
+tune-tui
+```
+
+To review the installer before running it, download `install.sh` from the repository and inspect it first.
+
 Type a query in the search box and press Enter. Results come from YouTube uploads, up to 50 per search. Select a result and press Enter to play it. Search history is saved at `$XDG_DATA_HOME/tune-tui/history.json` or `~/.local/share/tune-tui/history.json`.
 
 The selected result's thumbnail and channel details appear in the right sidebar. Kitty terminals use `kitten icat` to display the original thumbnail sharply; other terminals use a colored-block fallback. If the download fails, the sidebar shows a fallback message.
