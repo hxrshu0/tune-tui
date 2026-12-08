@@ -1,0 +1,55 @@
+# Tune TUI
+
+A terminal YouTube music browser written in Rust. It searches public YouTube uploads with `yt-dlp` and plays the selected result with MPV. MPV uses yt-dlp's extractor and selects the best available video and audio streams (`bestvideo*+bestaudio/best`); it opens a video window when the selected upload has video.
+
+## Requirements
+
+- Rust toolchain (edition 2021)
+- `yt-dlp`
+- `mpv` built with yt-dlp support
+- `curl` (downloads the selected video's thumbnail)
+- `kitten` from Kitty (optional, for sharp native terminal image display)
+
+On Arch Linux: `sudo pacman -S rust yt-dlp mpv`
+
+## Run
+
+```sh
+cargo run --release
+```
+
+Type a query in the search box and press Enter. Results come from YouTube uploads, up to 50 per search. Select a result and press Enter to play it. Search history is saved at `$XDG_DATA_HOME/tune-tui/history.json` or `~/.local/share/tune-tui/history.json`.
+
+The selected result's thumbnail and channel details appear in the right sidebar. Kitty terminals use `kitten icat` to display the original thumbnail sharply; other terminals use a colored-block fallback. If the download fails, the sidebar shows a fallback message.
+
+## Keys
+
+| Key | Action |
+| --- | --- |
+| `/` | Focus search |
+| `Enter` | Search while typing; play selected result otherwise |
+| `h`/`l`, `Tab`, `1`, `2` | Switch between results and history |
+| `j`/`k`, `↑`/`↓` | Select a track |
+| `g`/`G` | Jump to first/last track |
+| `Space` | Play/pause |
+| `s` | Stop playback |
+| `o` | Open the current track in an external player |
+| `t`/`T` | Cycle themes forward/backward |
+| `←`/`→` | Seek 5 seconds |
+| `[`/`]` | Seek 15 seconds |
+| `+`/`-` | Change volume |
+| `r` | Toggle track loop |
+| `n`/`p` | Next/previous in the current list |
+| `q` | Quit |
+
+Mouse support: click the search box or tabs, click a track to select it, double-click to play, click the seek bar to jump, and use the scroll wheel over the list or player to move through tracks or adjust volume.
+
+## Themes
+
+Press `t` to cycle through Rose Pine, Catppuccin Mocha, Tokyo Night, and Green. Press `T` to cycle backwards. The selected theme is saved in `theme.json` alongside the playback history and restored at launch.
+
+## External players
+
+Press `o` to hand the current track to an external player. By default this starts `vlc`; set `TUNE_TUI_EXTERNAL_PLAYER` to another executable name or path to choose a different player. The app asks yt-dlp for the best single audio/video stream URL and passes it as one argument, so the player needs to support direct HTTP media streams. VLC and MPV generally do; other players depend on their installed codecs and stream support. External players run independently, so their controls are not linked to the TUI. The built-in MPV player remains the option for full TUI controls and best separate video/audio stream selection.
+
+Windows Media Player is Windows-only and is not available in this Linux setup. Its format and HTTP-stream support can also depend on the Windows codecs installed.
