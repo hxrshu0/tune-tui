@@ -314,7 +314,9 @@ struct App {
     thumbnail_bytes: Option<Vec<u8>>,
     thumbnail_failed: bool,
     kitty_graphics: bool,
+    chafa_available: bool,
     kitty_rendered: Option<(String, Rect)>,
+    chafa_rendered: Option<(String, Rect)>,
     paused: bool,
     looping: bool,
     volume: f64,
@@ -351,6 +353,12 @@ impl App {
                 .stderr(Stdio::null())
                 .status()
                 .is_ok();
+        let chafa_available = Command::new("chafa")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok();
         let ipc_path = mpv_ipc_path();
         Self {
             query: String::new(),
@@ -385,7 +393,9 @@ impl App {
             thumbnail_bytes: None,
             thumbnail_failed: false,
             kitty_graphics,
+            chafa_available,
             kitty_rendered: None,
+            chafa_rendered: None,
             paused: false,
             looping: false,
             volume: 80.0,
@@ -1424,6 +1434,14 @@ fn kitty_preview_area(size: Rect) -> Rect {
 }
 
 fn render_kitty_thumbnail(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) {
+    if app.kitty_graphics {
+        render_kitty_graphics(terminal, app);
+    } else if app.chafa_available {
+        render_chafa_thumbnail(terminal, app);
+    }
+}
+
+fn render_kitty_graphics(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) {
     if !app.kitty_graphics {
         return;
     }
@@ -1478,6 +1496,62 @@ fn render_kitty_thumbnail(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     }
 }
 
+fn render_chafa_thumbnail(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) {
+    let selected_id = app
+        .visible_tracks()
+        .get(app.selected)
+        .map(|track| track.id.clone());
+    let Some(track_id) = selected_id else {
+        app.chafa_rendered = None;
+        return;
+    };
+    let Some(bytes) = app.thumbnail_bytes.as_deref() else {
+        return;
+    };
+    let Ok(size) = terminal.size() else { return };
+    let area = kitty_preview_area(size);
+    let key = (track_id, area);
+    if app.chafa_rendered.as_ref() == Some(&key) {
+        return;
+    }
+
+    let dimensions = format!("{}x{}", area.width, area.height);
+    let view_size = format!("{}x{}", size.width, size.height);
+    let thumbnail_path = env::temp_dir().join(format!(
+        "tune-tui-thumbnail-{}.img",
+        std::process::id()
+    ));
+    if fs::write(&thumbnail_path, bytes).is_err()
+        || execute!(terminal.backend_mut(), crossterm::cursor::MoveTo(area.x, area.y)).is_err()
+    {
+        app.chafa_available = false;
+        let _ = fs::remove_file(thumbnail_path);
+        return;
+    }
+    let rendered = Command::new("chafa")
+        .args([
+            "--probe=off",
+            "--relative=on",
+            "--scale=max",
+            "--size",
+            dimensions.as_str(),
+            "--view-size",
+            view_size.as_str(),
+        ])
+        .arg(&thumbnail_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::null())
+        .status();
+    let _ = fs::remove_file(thumbnail_path);
+
+    if rendered.is_ok_and(|status| status.success()) {
+        app.chafa_rendered = Some(key);
+    } else {
+        app.chafa_available = false;
+    }
+}
+
 fn clear_kitty_image(enabled: bool) {
     if enabled {
         let _ = Command::new("kitten")
@@ -1500,7 +1574,7 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(border, area);
 
     if let Some(image) = &app.thumbnail {
-        if app.kitty_graphics {
+        if app.kitty_graphics || app.chafa_available {
             frame.render_widget(Paragraph::new(""), chunks[0]);
         } else {
             frame.render_widget(Paragraph::new(thumbnail_text(image, chunks[0])), chunks[0]);
@@ -1546,8 +1620,10 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn thumbnail_text(image: &RgbImage, area: Rect) -> Text<'static> {
-    let width = area.width as u32;
-    let height = area.height as u32 * 2;
+    // A Braille character can represent eight pixels (2 wide by 4 tall),
+    // giving the ANSI fallback substantially more detail than half-blocks.
+    let width = area.width as u32 * 2;
+    let height = area.height as u32 * 4;
     if width == 0 || height == 0 {
         return Text::default();
     }
@@ -1558,34 +1634,65 @@ fn thumbnail_text(image: &RgbImage, area: Rect) -> Text<'static> {
     let y_offset = (height - resized.height()) / 2;
     let mut lines = Vec::with_capacity(area.height as usize);
     for cell_y in 0..area.height as u32 {
-        let mut spans = Vec::with_capacity(width as usize);
-        for x in 0..width {
-            let top_y = cell_y * 2;
-            let top = if x >= x_offset
-                && x < x_offset + resized.width()
-                && top_y >= y_offset
-                && top_y < y_offset + resized.height()
-            {
-                resized.get_pixel(x - x_offset, top_y - y_offset).0
-            } else {
-                [0, 0, 0]
+        let mut spans = Vec::with_capacity(area.width as usize);
+        for cell_x in 0..area.width as u32 {
+            const DOT_BITS: [u8; 8] = [0x01, 0x08, 0x02, 0x10, 0x04, 0x20, 0x40, 0x80];
+            let mut pixels = [[0u8; 3]; 8];
+            let mut brightness = [0.0f32; 8];
+            let mut brightness_sum = 0.0;
+            for index in 0..8 {
+                let x = cell_x * 2 + index % 2;
+                let y = cell_y * 4 + index / 2;
+                if x >= x_offset
+                    && x < x_offset + resized.width()
+                    && y >= y_offset
+                    && y < y_offset + resized.height()
+                {
+                    pixels[index as usize] = resized.get_pixel(x - x_offset, y - y_offset).0;
+                }
+                let pixel = pixels[index as usize];
+                brightness[index as usize] =
+                    0.2126 * pixel[0] as f32 + 0.7152 * pixel[1] as f32 + 0.0722 * pixel[2] as f32;
+                brightness_sum += brightness[index as usize];
+            }
+
+            let threshold = brightness_sum / 8.0;
+            let mut mask = 0u8;
+            let (mut on_sum, mut off_sum) = ([0u32; 3], [0u32; 3]);
+            let (mut on_count, mut off_count) = (0u32, 0u32);
+            for index in 0..8 {
+                let pixel = pixels[index as usize];
+                if brightness[index as usize] > threshold {
+                    mask |= DOT_BITS[index as usize];
+                    for channel in 0..3 {
+                        on_sum[channel] += pixel[channel] as u32;
+                    }
+                    on_count += 1;
+                } else {
+                    for channel in 0..3 {
+                        off_sum[channel] += pixel[channel] as u32;
+                    }
+                    off_count += 1;
+                }
+            }
+
+            let average = |sum: [u32; 3], count: u32| -> Color {
+                Color::Rgb(
+                    (sum[0] / count) as u8,
+                    (sum[1] / count) as u8,
+                    (sum[2] / count) as u8,
+                )
             };
-            let bottom_y = top_y + 1;
-            let bottom = if x >= x_offset
-                && x < x_offset + resized.width()
-                && bottom_y >= y_offset
-                && bottom_y < y_offset + resized.height()
-            {
-                resized.get_pixel(x - x_offset, bottom_y - y_offset).0
+            if mask == 0 {
+                spans.push(Span::styled(" ", Style::default().bg(average(off_sum, off_count))));
             } else {
-                [0, 0, 0]
-            };
-            spans.push(Span::styled(
-                "▀",
-                Style::default()
-                    .fg(Color::Rgb(top[0], top[1], top[2]))
-                    .bg(Color::Rgb(bottom[0], bottom[1], bottom[2])),
-            ));
+                let glyph = char::from_u32(0x2800 + mask as u32).unwrap_or(' ');
+                let mut style = Style::default().fg(average(on_sum, on_count));
+                if off_count > 0 {
+                    style = style.bg(average(off_sum, off_count));
+                }
+                spans.push(Span::styled(glyph.to_string(), style));
+            }
         }
         lines.push(Line::from(spans));
     }

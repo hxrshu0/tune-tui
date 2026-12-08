@@ -8,6 +8,7 @@ A terminal YouTube music browser written in Rust. It searches public YouTube upl
 - `yt-dlp`
 - `mpv` built with yt-dlp support
 - `curl` (downloads the selected video's thumbnail)
+- `chafa` (optional; improves thumbnails and uses supported terminal image protocols when available)
 - `kitten` from Kitty (optional, for sharp native terminal image display)
 
 On Arch Linux: `sudo pacman -S rust yt-dlp mpv`
@@ -54,7 +55,9 @@ cargo run --release
 
 Type a query in the search box and press Enter. Results come from YouTube uploads, up to 50 per search. Select a result and press Enter to play it. Search history is saved at `$XDG_DATA_HOME/tune-tui/history.json` or `~/.local/share/tune-tui/history.json` on Linux/macOS, and `%LOCALAPPDATA%\tune-tui\history.json` on Windows.
 
-The selected result's thumbnail and channel details appear in the right sidebar. Kitty terminals use `kitten icat` to display the original thumbnail sharply; other terminals use a colored-block fallback. If the download fails, the sidebar shows a fallback message.
+The selected result's thumbnail and channel details appear in the right sidebar. Kitty terminals use `kitten icat`; when Chafa is installed, other terminals use Chafa to select a supported image format, including Kitty, iTerm2, Sixel, or colored text art. Without Chafa, Tune TUI uses its built-in Braille fallback. A terminal must support a pixel-image protocol to show the original image sharply; terminals without one use text art. If the download fails, the sidebar shows a fallback message.
+
+Install Chafa with your system package manager. On Arch Linux, run `sudo pacman -S chafa`; on Windows, run `winget install hpjansson.Chafa`. See the [Chafa download page](https://hpjansson.org/chafa/download/) for other systems.
 
 ## Keys
 
