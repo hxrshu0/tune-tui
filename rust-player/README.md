@@ -12,6 +12,8 @@ A terminal YouTube music browser written in Rust. It searches public YouTube upl
 
 On Arch Linux: `sudo pacman -S rust yt-dlp mpv`
 
+On Windows, install Rust with rustup and make sure `yt-dlp.exe` and `mpv.exe` are on `PATH`. `curl.exe` enables thumbnail downloads and is optional.
+
 ## Run
 
 ```sh
@@ -34,7 +36,31 @@ tune-tui
 
 To review the installer before running it, download `install.sh` from the repository and inspect it first.
 
-Type a query in the search box and press Enter. Results come from YouTube uploads, up to 50 per search. Select a result and press Enter to play it. Search history is saved at `$XDG_DATA_HOME/tune-tui/history.json` or `~/.local/share/tune-tui/history.json`.
+On Windows, run this in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/hxrshu0/tune-tui/main/install.ps1 | iex
+```
+
+The Windows installer builds the app and installs it with Cargo. If `tune-tui` is not found afterward, add `%USERPROFILE%\.cargo\bin` to `PATH`.
+
+## Updating
+
+Tune TUI checks GitHub for a newer `main` commit at startup and every 30 minutes when it has an internet connection. When an update is found, the header shows an update prompt. Press `u` to close Tune TUI and install the update. If the search field has text, press `Esc` first, then `u`.
+
+You can also update manually. On Linux or macOS, run:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/hxrshu0/tune-tui/main/update.sh | sh
+```
+
+On Windows, run this in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/hxrshu0/tune-tui/main/update.ps1 | iex
+```
+
+Type a query in the search box and press Enter. Results come from YouTube uploads, up to 50 per search. Select a result and press Enter to play it. Search history is saved at `$XDG_DATA_HOME/tune-tui/history.json` or `~/.local/share/tune-tui/history.json` on Linux/macOS, and `%LOCALAPPDATA%\tune-tui\history.json` on Windows.
 
 The selected result's thumbnail and channel details appear in the right sidebar. Kitty terminals use `kitten icat` to display the original thumbnail sharply; other terminals use a colored-block fallback. If the download fails, the sidebar shows a fallback message.
 
@@ -55,6 +81,7 @@ The selected result's thumbnail and channel details appear in the right sidebar.
 | `[`/`]` | Seek 15 seconds |
 | `+`/`-` | Change volume |
 | `r` | Toggle track loop |
+| `u` | Install an available update |
 | `n`/`p` | Next/previous in the current list |
 | `q` | Quit |
 
@@ -68,4 +95,4 @@ Press `t` to cycle through Rose Pine, Catppuccin Mocha, Tokyo Night, and Green. 
 
 Press `o` to hand the current track to an external player. By default this starts `vlc`; set `TUNE_TUI_EXTERNAL_PLAYER` to another executable name or path to choose a different player. The app asks yt-dlp for the best single audio/video stream URL and passes it as one argument, so the player needs to support direct HTTP media streams. VLC and MPV generally do; other players depend on their installed codecs and stream support. External players run independently, so their controls are not linked to the TUI. The built-in MPV player remains the option for full TUI controls and best separate video/audio stream selection.
 
-Windows Media Player is Windows-only and is not available in this Linux setup. Its format and HTTP-stream support can also depend on the Windows codecs installed.
+On Windows, set `TUNE_TUI_EXTERNAL_PLAYER` to an installed player executable such as `vlc.exe` or `mpv.exe` if you want to use the `o` key with an external player.

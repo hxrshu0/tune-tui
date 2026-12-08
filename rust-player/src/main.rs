@@ -1,13 +1,20 @@
 use std::{
     env, fs,
     io::{self, BufRead, BufReader, Write},
-    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, Sender},
     thread,
     time::{Duration, Instant},
 };
+
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+
+#[cfg(unix)]
+type MpvIpcStream = UnixStream;
+#[cfg(windows)]
+type MpvIpcStream = fs::File;
 
 use anyhow::{anyhow, Context, Result};
 use crossterm::{
@@ -21,7 +28,7 @@ use crossterm::{
 use image::{imageops::FilterType, RgbImage};
 use ratatui::{
     backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout, Position, Rect},
+    layout::{Alignment, Constraint, Direction, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Tabs, Wrap},
@@ -29,6 +36,9 @@ use ratatui::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+const BUILD_COMMIT: &str = env!("TUNE_TUI_BUILD_COMMIT");
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -116,6 +126,38 @@ impl Theme {
     }
 }
 
+#[cfg(windows)]
+fn app_data_dir() -> PathBuf {
+    env::var_os("LOCALAPPDATA")
+        .or_else(|| env::var_os("APPDATA"))
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("USERPROFILE")
+                .map(|home| PathBuf::from(home).join("AppData/Local"))
+        })
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("tune-tui")
+}
+
+#[cfg(not(windows))]
+fn app_data_dir() -> PathBuf {
+    env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("tune-tui")
+}
+
+#[cfg(windows)]
+fn mpv_ipc_path() -> PathBuf {
+    PathBuf::from(format!(r"\\.\pipe\tune-tui-{}", std::process::id()))
+}
+
+#[cfg(unix)]
+fn mpv_ipc_path() -> PathBuf {
+    env::temp_dir().join(format!("tune-tui-{}.sock", std::process::id()))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Track {
     id: String,
@@ -148,7 +190,7 @@ impl Track {
             .and_then(Value::as_str)
             .or_else(|| value.get("thumbnail").and_then(Value::as_str))
             .map(str::to_owned)
-            .or_else(|| Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")));
+            .or_else(|| Some(format!("https://i.ytimg.com/vi/{id}/maxresdefault.jpg")));
         Some(Self {
             id,
             title: value.get("title")?.as_str()?.to_owned(),
@@ -164,18 +206,73 @@ impl Track {
         })
     }
 
-    fn label(&self) -> String {
-        format!(
-            "{}  ·  {}  ·  {}",
-            self.title,
-            self.uploader,
-            format_time(self.duration.unwrap_or(0.0))
-        )
+    fn thumbnail_urls(&self) -> Vec<String> {
+        let mut urls = vec![format!(
+            "https://i.ytimg.com/vi/{}/maxresdefault.jpg",
+            self.id
+        )];
+        if let Some(url) = &self.thumbnail_url {
+            urls.push(url.clone());
+        }
+        for quality in ["sddefault", "hq720", "hqdefault"] {
+            urls.push(format!(
+                "https://i.ytimg.com/vi/{}/{quality}.jpg",
+                self.id
+            ));
+        }
+        let mut unique = Vec::with_capacity(urls.len());
+        for url in urls {
+            if !unique.contains(&url) {
+                unique.push(url);
+            }
+        }
+        unique
     }
+}
+
+fn download_best_thumbnail(urls: &[String]) -> (Option<Vec<u8>>, Option<RgbImage>) {
+    let mut best: Option<(u64, Vec<u8>, RgbImage)> = None;
+    for url in urls {
+        let Some(bytes) = Command::new("curl")
+            .args([
+                "--location",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--connect-timeout",
+                "3",
+                "--max-time",
+                "8",
+                url.as_str(),
+            ])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| output.stdout)
+        else {
+            continue;
+        };
+        let Ok(decoded) = image::load_from_memory(&bytes) else {
+            continue;
+        };
+        let image = decoded.to_rgb8();
+        let pixels = u64::from(image.width()) * u64::from(image.height());
+        if best.as_ref().map_or(true, |(best_pixels, _, _)| pixels > *best_pixels) {
+            best = Some((pixels, bytes, image));
+        }
+        if pixels >= 640 * 360 {
+            break;
+        }
+    }
+    best.map_or((None, None), |(_, bytes, image)| (Some(bytes), Some(image)))
 }
 
 enum SearchMessage {
     Finished(Result<Vec<Track>, String>),
+}
+
+enum UpdateMessage {
+    Checked(Option<bool>),
 }
 
 struct ThumbnailMessage {
@@ -204,6 +301,12 @@ struct App {
     search_tx: Sender<SearchMessage>,
     search_rx: Receiver<SearchMessage>,
     searching: bool,
+    update_tx: Sender<UpdateMessage>,
+    update_rx: Receiver<UpdateMessage>,
+    update_checking: bool,
+    update_available: bool,
+    last_update_check: Option<Instant>,
+    update_requested: bool,
     thumbnail_tx: Sender<ThumbnailMessage>,
     thumbnail_rx: Receiver<ThumbnailMessage>,
     requested_thumbnail_id: Option<String>,
@@ -226,12 +329,9 @@ struct App {
 impl App {
     fn new() -> Self {
         let (search_tx, search_rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
         let (thumbnail_tx, thumbnail_rx) = mpsc::channel();
-        let data_dir = env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("tune-tui");
+        let data_dir = app_data_dir();
         let history_path = data_dir.join("history.json");
         let mpv_log_path = data_dir.join("mpv.log");
         let theme_path = data_dir.join("theme.json");
@@ -251,7 +351,7 @@ impl App {
                 .stderr(Stdio::null())
                 .status()
                 .is_ok();
-        let ipc_path = env::temp_dir().join(format!("tune-tui-{}.sock", std::process::id()));
+        let ipc_path = mpv_ipc_path();
         Self {
             query: String::new(),
             input_active: !has_history,
@@ -272,6 +372,12 @@ impl App {
             search_tx,
             search_rx,
             searching: false,
+            update_tx,
+            update_rx,
+            update_checking: false,
+            update_available: false,
+            last_update_check: None,
+            update_requested: false,
             thumbnail_tx,
             thumbnail_rx,
             requested_thumbnail_id: None,
@@ -290,6 +396,30 @@ impl App {
             theme_path,
             theme,
         }
+    }
+
+    fn sync_update_check(&mut self) {
+        while let Ok(UpdateMessage::Checked(latest)) = self.update_rx.try_recv() {
+            self.update_checking = false;
+            self.update_available = latest.unwrap_or(false);
+        }
+
+        if BUILD_COMMIT == "unknown" || self.update_available || self.update_checking {
+            return;
+        }
+        let check_due = self
+            .last_update_check
+            .map_or(true, |last_check| last_check.elapsed() >= UPDATE_CHECK_INTERVAL);
+        if !check_due {
+            return;
+        }
+
+        self.last_update_check = Some(Instant::now());
+        self.update_checking = true;
+        let tx = self.update_tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(UpdateMessage::Checked(remote_update_available()));
+        });
     }
 
     fn start_search(&mut self) {
@@ -349,29 +479,10 @@ impl App {
         let (Some(track), Some(track_id)) = (selected, next_id) else {
             return;
         };
-        let url = track
-            .thumbnail_url
-            .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", track.id));
+        let urls = track.thumbnail_urls();
         let tx = self.thumbnail_tx.clone();
         thread::spawn(move || {
-            let bytes = Command::new("curl")
-                .args([
-                    "--location",
-                    "--fail",
-                    "--silent",
-                    "--show-error",
-                    "--max-time",
-                    "12",
-                    &url,
-                ])
-                .output()
-                .ok()
-                .filter(|output| output.status.success())
-                .map(|output| output.stdout);
-            let image = bytes
-                .as_deref()
-                .and_then(|bytes| image::load_from_memory(bytes).ok())
-                .map(|image| image.to_rgb8());
+            let (bytes, image) = download_best_thumbnail(&urls);
             let _ = tx.send(ThumbnailMessage {
                 track_id,
                 image,
@@ -431,7 +542,7 @@ impl App {
             .mpv
             .as_mut()
             .is_some_and(|child| child.try_wait().is_ok_and(|status| status.is_none()));
-        if running && self.ipc_path.exists() {
+        if running && mpv_ipc_available(&self.ipc_path) {
             return Ok(());
         }
         if running {
@@ -441,7 +552,7 @@ impl App {
             }
         }
         self.mpv = None;
-        let _ = fs::remove_file(&self.ipc_path);
+        remove_mpv_ipc_endpoint(&self.ipc_path);
         if let Some(parent) = self.mpv_log_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -463,7 +574,7 @@ impl App {
         self.mpv = Some(child);
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
-            if self.ipc_path.exists() {
+            if mpv_ipc_available(&self.ipc_path) {
                 return Ok(());
             }
             let exited = self
@@ -701,7 +812,7 @@ fn external_stream_url(video_url: &str) -> Result<String> {
 
 fn mpv_command(path: &Path, command: Value) -> Result<()> {
     let mut stream = connect_mpv(path)?;
-    stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+    set_ipc_read_timeout(&stream, Some(Duration::from_millis(500)))?;
     serde_json::to_writer(&mut stream, &json!({"command": command}))?;
     stream.write_all(b"\n")?;
     stream.flush()?;
@@ -720,9 +831,7 @@ fn mpv_command(path: &Path, command: Value) -> Result<()> {
 
 fn mpv_get(path: &Path, property: &str) -> Option<Value> {
     let mut stream = connect_mpv(path).ok()?;
-    stream
-        .set_read_timeout(Some(Duration::from_millis(250)))
-        .ok()?;
+    set_ipc_read_timeout(&stream, Some(Duration::from_millis(250))).ok()?;
     serde_json::to_writer(&mut stream, &json!({"command": ["get_property", property]})).ok()?;
     stream.write_all(b"\n").ok()?;
     let mut line = String::new();
@@ -733,10 +842,10 @@ fn mpv_get(path: &Path, property: &str) -> Option<Value> {
         .cloned()
 }
 
-fn connect_mpv(path: &Path) -> Result<UnixStream> {
+fn connect_mpv(path: &Path) -> Result<MpvIpcStream> {
     let mut last_error = None;
     for _ in 0..5 {
-        match UnixStream::connect(path) {
+        match open_mpv_ipc(path) {
             Ok(stream) => return Ok(stream),
             Err(error) => {
                 last_error = Some(error);
@@ -747,6 +856,118 @@ fn connect_mpv(path: &Path) -> Result<UnixStream> {
     Err(last_error
         .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "MPV IPC socket unavailable"))
         .into())
+}
+
+fn mpv_ipc_available(path: &Path) -> bool {
+    connect_mpv(path).is_ok()
+}
+
+#[cfg(unix)]
+fn open_mpv_ipc(path: &Path) -> io::Result<MpvIpcStream> {
+    UnixStream::connect(path)
+}
+
+#[cfg(windows)]
+fn open_mpv_ipc(path: &Path) -> io::Result<MpvIpcStream> {
+    fs::OpenOptions::new().read(true).write(true).open(path)
+}
+
+#[cfg(unix)]
+fn set_ipc_read_timeout(stream: &MpvIpcStream, timeout: Option<Duration>) -> io::Result<()> {
+    stream.set_read_timeout(timeout)
+}
+
+#[cfg(windows)]
+fn set_ipc_read_timeout(_stream: &MpvIpcStream, _timeout: Option<Duration>) -> io::Result<()> {
+    // std::fs::File does not expose a read timeout for named pipes.
+    Ok(())
+}
+
+#[cfg(unix)]
+fn remove_mpv_ipc_endpoint(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
+#[cfg(windows)]
+fn remove_mpv_ipc_endpoint(_path: &Path) {}
+
+fn remote_update_available() -> Option<bool> {
+    let compare_url = format!(
+        "https://api.github.com/repos/hxrshu0/tune-tui/compare/{BUILD_COMMIT}...main?per_page=1"
+    );
+    #[cfg(windows)]
+    let powershell_command = format!(
+        "$compare = Invoke-RestMethod -Uri '{compare_url}' -Headers @{{ Accept = 'application/vnd.github+json' }}; $compare | Select-Object status,ahead_by,behind_by | ConvertTo-Json -Compress"
+    );
+    #[cfg(unix)]
+    let output = Command::new("curl")
+        .args([
+            "--fail",
+            "--location",
+            "--silent",
+            "--show-error",
+            "--connect-timeout",
+            "3",
+            "--max-time",
+            "8",
+            "--header",
+            "Accept: application/vnd.github+json",
+            compare_url.as_str(),
+        ])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    #[cfg(unix)]
+    let data: Value = serde_json::from_slice(&output.stdout).ok()?;
+    #[cfg(windows)]
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            powershell_command.as_str(),
+        ])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    #[cfg(windows)]
+    let data: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let ahead_by = data.get("ahead_by")?.as_u64()?;
+    let behind_by = data.get("behind_by")?.as_u64()?;
+    Some(ahead_by > 0 && behind_by == 0)
+}
+
+#[cfg(unix)]
+fn run_update_script() -> Result<()> {
+    let status = Command::new("sh")
+        .args([
+            "-c",
+            r#"set -eu; update_script="$(mktemp "${TMPDIR:-/tmp}/tune-tui-update.XXXXXX")"; trap 'rm -f "$update_script"' EXIT; curl --fail --location --silent --show-error --retry 3 'https://raw.githubusercontent.com/hxrshu0/tune-tui/main/update.sh' -o "$update_script"; sh "$update_script""#,
+        ])
+        .status()
+        .context("could not start the Tune TUI updater")?;
+    if !status.success() {
+        return Err(anyhow!("Tune TUI updater exited with {status}"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn run_update_script() -> Result<()> {
+    let status = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            "$ErrorActionPreference='Stop'; Invoke-RestMethod -Uri 'https://raw.githubusercontent.com/hxrshu0/tune-tui/main/update.ps1' | Invoke-Expression",
+        ])
+        .status()
+        .context("could not start PowerShell for the Tune TUI updater")?;
+    if !status.success() {
+        return Err(anyhow!("Tune TUI updater exited with {status}"));
+    }
+    Ok(())
 }
 
 fn format_time(seconds: f64) -> String {
@@ -782,12 +1003,18 @@ fn main() -> Result<()> {
         let _ = child.kill();
     }
     clear_kitty_image(app.kitty_graphics);
-    let _ = fs::remove_file(&app.ipc_path);
+    remove_mpv_ipc_endpoint(&app.ipc_path);
+    if app.update_requested {
+        if let Err(error) = run_update_script() {
+            eprintln!("Tune TUI update failed: {error:#}");
+        }
+    }
     result
 }
 
 fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> Result<()> {
     loop {
+        app.sync_update_check();
         app.receive_search();
         app.sync_thumbnail();
         app.poll_player();
@@ -808,6 +1035,13 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> 
 }
 
 fn handle_key(key: KeyEvent, app: &mut App) -> bool {
+    if app.update_available
+        && key.code == KeyCode::Char('u')
+        && (!app.input_active || app.query.is_empty())
+    {
+        app.update_requested = true;
+        return true;
+    }
     if app.input_active {
         match key.code {
             KeyCode::Esc => app.input_active = false,
@@ -881,6 +1115,23 @@ fn handle_key(key: KeyEvent, app: &mut App) -> bool {
     false
 }
 
+fn library_columns(area: Rect) -> [Rect; 2] {
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
+        .split(area);
+    [columns[0], columns[1]]
+}
+
+fn sidebar_content_areas(area: Rect) -> [Rect; 2] {
+    let inner = Block::default().borders(Borders::ALL).inner(area);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(3)])
+        .split(inner);
+    [chunks[0], chunks[1]]
+}
+
 fn handle_mouse(mouse: MouseEvent, app: &mut App, size: Rect) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -896,10 +1147,7 @@ fn handle_mouse(mouse: MouseEvent, app: &mut App, size: Rect) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(3), Constraint::Min(2)])
         .split(rows[2]);
-    let content_chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(70), Constraint::Percentage(30)])
-        .split(list_chunks[1]);
+    let content_chunks = library_columns(list_chunks[1]);
     let player_rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -989,21 +1237,30 @@ fn draw(frame: &mut Frame, app: &mut App) {
         Block::default().style(Style::default().bg(palette.background)),
         area,
     );
-    let title = Paragraph::new(Line::from(vec![
-        Span::styled(
-            " TUNE ",
+    let subtitle = if app.update_available {
+        if app.input_active && !app.query.is_empty() {
+            "Update available · press Esc, then u".to_owned()
+        } else {
+            "Update available · press u to update".to_owned()
+        }
+    } else if app.update_checking {
+        format!("{} · checking for updates…", app.theme.name())
+    } else {
+        format!("{} · YouTube music in your terminal", app.theme.name())
+    };
+    let title = Paragraph::new(Text::from(vec![
+        Line::from(Span::styled(
+            "TUNE TUI",
             Style::default()
-                .fg(palette.selected_text)
-                .bg(palette.accent)
+                .fg(palette.accent)
                 .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("  {} · YouTube music in your terminal", app.theme.name()),
-            Style::default()
-                .fg(palette.text)
-                .add_modifier(Modifier::BOLD),
-        ),
+        )),
+        Line::from(Span::styled(
+            subtitle,
+            Style::default().fg(palette.muted),
+        )),
     ]))
+    .alignment(Alignment::Center)
     .style(Style::default().bg(palette.background))
     .block(
         Block::default()
@@ -1046,10 +1303,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(3), Constraint::Min(2)])
         .split(list_area);
-    let content_chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(70), Constraint::Percentage(30)])
-        .split(list_chunks[1]);
+    let content_chunks = library_columns(list_chunks[1]);
     let tabs = Tabs::new(vec![
         Line::from("Search results"),
         Line::from(format!("History ({})", app.history.len())),
@@ -1074,7 +1328,36 @@ fn draw(frame: &mut Frame, app: &mut App) {
     let track_count = tracks.len();
     let items: Vec<ListItem> = tracks
         .iter()
-        .map(|track| ListItem::new(track.label()))
+        .enumerate()
+        .map(|(index, track)| {
+            let selected = index == app.selected;
+            let title_color = if selected {
+                palette.selected_text
+            } else {
+                palette.accent
+            };
+            let detail_color = if selected {
+                palette.selected_text
+            } else {
+                palette.muted
+            };
+            ListItem::new(Text::from(vec![
+                Line::from(Span::styled(
+                    track.title.as_str(),
+                    Style::default()
+                        .fg(title_color)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    format!(
+                        "{}  ·  {}",
+                        track.uploader,
+                        format_time(track.duration.unwrap_or(0.0))
+                    ),
+                    Style::default().fg(detail_color),
+                )),
+            ]))
+        })
         .collect();
     let list = List::new(items)
         .block(
@@ -1121,16 +1404,8 @@ fn kitty_preview_area(size: Rect) -> Rect {
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(3), Constraint::Min(2)])
         .split(rows[2]);
-    let columns = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(70), Constraint::Percentage(30)])
-        .split(library[1]);
-    let sidebar = Block::default().borders(Borders::ALL);
-    let inner = sidebar.inner(columns[1]);
-    Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(3)])
-        .split(inner)[0]
+    let columns = library_columns(library[1]);
+    sidebar_content_areas(columns[1])[0]
 }
 
 fn render_kitty_thumbnail(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) {
@@ -1206,12 +1481,8 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
         .title(" Selected video ")
         .border_style(Style::default().fg(palette.border))
         .style(Style::default().bg(palette.background));
-    let inner = border.inner(area);
+    let chunks = sidebar_content_areas(area);
     frame.render_widget(border, area);
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(3)])
-        .split(inner);
 
     if let Some(image) = &app.thumbnail {
         if app.kitty_graphics {
@@ -1240,7 +1511,7 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
                 Line::from(Span::styled(
                     track.title.as_str(),
                     Style::default()
-                        .fg(palette.text)
+                        .fg(palette.accent)
                         .bg(palette.background)
                         .add_modifier(Modifier::BOLD),
                 )),
@@ -1266,7 +1537,7 @@ fn thumbnail_text(image: &RgbImage, area: Rect) -> Text<'static> {
         return Text::default();
     }
     let resized = image::DynamicImage::ImageRgb8(image.clone())
-        .resize(width, height, FilterType::Triangle)
+        .resize(width, height, FilterType::Lanczos3)
         .to_rgb8();
     let x_offset = (width - resized.width()) / 2;
     let y_offset = (height - resized.height()) / 2;
