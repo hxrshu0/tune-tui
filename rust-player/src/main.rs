@@ -1239,14 +1239,32 @@ fn draw(frame: &mut Frame, app: &mut App) {
     );
     let subtitle = if app.update_available {
         if app.input_active && !app.query.is_empty() {
-            "Update available · press Esc, then u".to_owned()
+            Line::from(Span::styled(
+                "  ↑ UPDATE AVAILABLE · ESC, THEN U  ",
+                Style::default()
+                    .fg(palette.selected_text)
+                    .bg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ))
         } else {
-            "Update available · press u to update".to_owned()
+            Line::from(Span::styled(
+                "  ↑ UPDATE AVAILABLE · PRESS U TO UPDATE  ",
+                Style::default()
+                    .fg(palette.selected_text)
+                    .bg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ))
         }
     } else if app.update_checking {
-        format!("{} · checking for updates…", app.theme.name())
+        Line::from(Span::styled(
+            format!("{} · checking for updates…", app.theme.name()),
+            Style::default().fg(palette.muted),
+        ))
     } else {
-        format!("{} · YouTube music in your terminal", app.theme.name())
+        Line::from(Span::styled(
+            format!("{} · YouTube music in your terminal", app.theme.name()),
+            Style::default().fg(palette.muted),
+        ))
     };
     let title = Paragraph::new(Text::from(vec![
         Line::from(Span::styled(
@@ -1255,10 +1273,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                 .fg(palette.accent)
                 .add_modifier(Modifier::BOLD),
         )),
-        Line::from(Span::styled(
-            subtitle,
-            Style::default().fg(palette.muted),
-        )),
+        subtitle,
     ]))
     .alignment(Alignment::Center)
     .style(Style::default().bg(palette.background))
